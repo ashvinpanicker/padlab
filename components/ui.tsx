@@ -90,6 +90,7 @@ const PATHS: Record<string, string> = {
   drum: 'M4 8c0-1.66 3.58-3 8-3s8 1.34 8 3-3.58 3-8 3-8-1.34-8-3Zm0 0v8c0 1.66 3.58 3 8 3s8-1.34 8-3V8M8 2l3 6m5-6-3 6',
   video: 'M3 7a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm13 3 5-3v10l-5-3',
   wave: 'M3 12h2l2-6 3 12 3-9 2 6 2-3h4',
+  pack: 'M4 7l8-4 8 4v10l-8 4-8-4V7Zm0 0 8 4m0 0 8-4m-8 4v10',
 };
 export function Icon({ name, className = 'size-5' }: { name: keyof typeof PATHS | string; className?: string }) {
   return (

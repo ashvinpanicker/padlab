@@ -9,6 +9,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/api/fetch') return proxy(url.searchParams.get('url'));
+    if (url.pathname === '/api/pack') return pack(url.searchParams.get('url'));
     return env.ASSETS.fetch(request);
   },
 };
@@ -44,3 +45,36 @@ async function proxy(target) {
 }
 
 const fail = (status, message) => new Response(message, { status, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+
+// ---- Soundbo pack links (Google Drive / Dropbox / plain https .zip) ----
+const MAX_PACK = 200 * 1024 * 1024;
+
+function directLink(u) {
+  const host = u.hostname.toLowerCase();
+  if (host.endsWith('drive.google.com') || host.endsWith('docs.google.com')) {
+    const id = (u.pathname.match(/\/d\/([\w-]{10,})/) || [])[1] || u.searchParams.get('id');
+    if (!id) return null;
+    // confirm=t skips Drive's "can't scan for viruses" page on bigger files
+    return `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t`;
+  }
+  if (host.endsWith('dropbox.com')) { u.searchParams.set('dl', '1'); return u.toString(); }
+  return u.toString();
+}
+
+async function pack(target) {
+  let u;
+  try { u = new URL(target ?? ''); } catch { return fail(400, 'Paste a full link starting with https://'); }
+  if (!/^https?:$/.test(u.protocol)) return fail(400, 'Paste a full link starting with https://');
+  const direct = directLink(u);
+  if (!direct) return fail(400, "That Google Drive link doesn't point at a file. Share the pack's .zip file, not a folder.");
+  let res;
+  try { res = await fetch(direct, { redirect: 'follow', headers: { 'user-agent': 'PadLab/1.0' } }); }
+  catch { return fail(502, 'Could not reach that link.'); }
+  if ([401, 403, 404].includes(res.status)) return fail(403, 'Couldn\'t open that link. In Google Drive, set the file to "Anyone with the link".');
+  if (!res.ok) return fail(502, `The link returned ${res.status}.`);
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > MAX_PACK) return fail(413, 'Pack is larger than 200 MB.');
+  const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+  if (head[0] !== 0x50 || head[1] !== 0x4b) return fail(415, 'That link didn\'t give a .zip file. In Google Drive, set the file to "Anyone with the link".');
+  return new Response(buf, { headers: { 'content-type': 'application/zip', 'cache-control': 'no-store' } });
+}

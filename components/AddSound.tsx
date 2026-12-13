@@ -2,11 +2,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { audioCtx } from '@/lib/audio';
+import { fetchPack, parsePack, type ParsedPack } from '@/lib/packs';
 import type { Studio } from '@/lib/useStudio';
 import Sheet from './Sheet';
 import { Icon } from './ui';
 
-type Mode = 'mic' | 'tab' | 'link' | null;
+type Mode = 'mic' | 'tab' | 'link' | 'pack' | null;
 
 /** The "get a sound in" grid: upload, mic, tab audio, link, built-in kit. */
 export default function AddSound({ s, onFile }: { s: Studio; onFile: (files: File[]) => Promise<void> }) {
@@ -27,6 +28,7 @@ export default function AddSound({ s, onFile }: { s: Studio; onFile: (files: Fil
     { id: 'mic', icon: 'mic', title: 'Record', sub: 'Use your mic', act: () => setMode('mic') },
     ...(canTab ? [{ id: 'tab', icon: 'tab', title: 'Record a tab', sub: 'YouTube, SoundCloud…', act: () => setMode('tab') }] : []),
     { id: 'link', icon: 'link', title: 'From a link', sub: 'Direct .mp3/.wav/.mp4', act: () => setMode('link') },
+    { id: 'pack', icon: 'pack', title: 'Soundbo pack', sub: '.zip or Drive link', act: () => setMode('pack') },
     ...(!hasKit ? [{ id: 'kit', icon: 'drum', title: 'Drum kit', sub: '8 built-in hits', act: () => s.loadKit() }] : []),
   ];
 
@@ -51,6 +53,9 @@ export default function AddSound({ s, onFile }: { s: Studio; onFile: (files: Fil
 
       <Sheet open={mode === 'mic' || mode === 'tab'} onClose={() => setMode(null)} title={mode === 'tab' ? 'Record a tab' : 'Record'}>
         {(mode === 'mic' || mode === 'tab') && <Recorder kind={mode} n={s.sources.length + 1} onDone={done} />}
+      </Sheet>
+      <Sheet open={mode === 'pack'} onClose={() => setMode(null)} title="Import a Soundbo pack">
+        {mode === 'pack' && <PackImport s={s} onDone={() => setMode(null)} />}
       </Sheet>
       <Sheet open={mode === 'link'} onClose={() => setMode(null)} title="From a link">
         {mode === 'link' && <LinkImport canTab={canTab} onDone={done} onTab={() => setMode('tab')} onMic={() => setMode('mic')} />}
@@ -200,7 +205,7 @@ function LinkImport({ canTab, onDone, onTab, onMic }: { canTab: boolean; onDone:
 
       {streaming ? (
         <div className="rounded-2xl bg-zinc-800/60 p-4 text-sm text-zinc-300 flex flex-col gap-3">
-          <p>{host.replace(/^www\./, '')} doesn’t allow downloading its audio. Play it and record it instead:</p>
+          <p>{host.replace(/^www\./, '')} can’t be downloaded from a web page. Make the clip in Soundbo and import its pack, or play it and record it here:</p>
           <div className="flex gap-2">
             {canTab && <button type="button" onClick={onTab} className="h-10 px-4 rounded-full bg-white text-black text-sm font-medium">Record a tab</button>}
             <button type="button" onClick={onMic} className="h-10 px-4 rounded-full bg-zinc-700 text-sm">Record with mic</button>
@@ -214,5 +219,69 @@ function LinkImport({ canTab, onDone, onTab, onMic }: { canTab: boolean; onDone:
       {err && <p className="text-sm text-rose-400">{err}</p>}
       <p className="text-xs text-zinc-500">Works with direct links to audio or video files (archive.org, Freesound previews, your own Drive/Dropbox direct links).</p>
     </form>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+
+function PackImport({ s, onDone }: { s: Studio; onDone: () => void }) {
+  const file = useRef<HTMLInputElement>(null);
+  const [url, setUrl] = useState('');
+  const [into, setInto] = useState<'new' | 'current'>('new');
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+  const canAdd = s.project?.kind === 'board';
+
+  async function run(get: () => Promise<ArrayBuffer>) {
+    setErr('');
+    try {
+      setBusy('Downloading…');
+      const data = await get();
+      const pack: ParsedPack = await parsePack(data, (d, t) => setBusy(`Loading sounds ${d}/${t}…`));
+      setBusy('Saving…');
+      await s.importPack(pack, canAdd ? into : 'new');
+      onDone();
+    } catch (e) {
+      setErr((e as Error).message || 'Could not import that pack.');
+    }
+    setBusy('');
+  }
+
+
+  return (
+    <div className="flex flex-col gap-5">
+      <p className="text-sm text-zinc-400">In Soundbo, open <b className="text-zinc-200">Friends &amp; packs</b> and use <b className="text-zinc-200">Export my pack</b>, or use your group’s library link. Clips keep their names, emoji and volume.</p>
+
+      {canAdd && (
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-800/60">
+          {(['new', 'current'] as const).map((k) => (
+            <button key={k} onClick={() => setInto(k)} className={`h-9 rounded-lg text-xs ${into === k ? 'bg-white text-black font-medium' : 'text-zinc-400'}`}>
+              {k === 'new' ? 'New soundboard' : `Add to ${s.project?.name}`}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <button disabled={!!busy} onClick={() => file.current?.click()} className="h-12 rounded-2xl bg-white text-black font-semibold disabled:opacity-40">
+        Choose .zip file
+      </button>
+      <input ref={file} type="file" accept=".zip,application/zip" hidden
+        onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) run(() => f.arrayBuffer()); }} />
+
+      <div className="flex items-center gap-3 text-xs text-zinc-500"><span className="h-px flex-1 bg-white/10" />or paste a link<span className="h-px flex-1 bg-white/10" /></div>
+
+      <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (url) run(() => fetchPack(url)); }}>
+        <input value={url} onChange={(e) => setUrl(e.target.value.trim())} inputMode="url" placeholder="Google Drive or Dropbox link"
+          className="flex-1 min-w-0 h-12 px-4 rounded-xl bg-zinc-800 outline-none focus:ring-2 ring-white/20 text-base" />
+        <button disabled={!url || !!busy} className="h-12 px-4 rounded-xl bg-zinc-700 text-sm font-medium disabled:opacity-40">Import</button>
+      </form>
+
+      {busy && (
+        <p className="flex items-center gap-2 text-sm text-zinc-300">
+          <span className="size-4 rounded-full border-2 border-white/20 border-t-white animate-spin" />{busy}
+        </p>
+      )}
+      {err && <p className="text-sm text-rose-400">{err}</p>}
+    </div>
   );
 }

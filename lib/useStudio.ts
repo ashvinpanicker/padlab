@@ -8,6 +8,7 @@ import {
   COLORS, DEFAULT_ROUTING, DEFAULT_SETTINGS, PAD_COUNT, STEPS, newProject, uid,
   type Group, type Pattern, type Project, type Routing, type Sample, type Scene, type SceneEvent, type Settings, type Source, type Target,
 } from './types';
+import type { ParsedPack } from './packs';
 
 const EMPTY_PADS: (string | null)[] = Array(PAD_COUNT).fill(null);
 const errText = (e: unknown) => (e as Error)?.message || 'This file could not be read.';
@@ -23,6 +24,7 @@ export function useStudio() {
   const [ready, setReady] = useState(false);
   const [hits, setHits] = useState<number[]>(Array(PAD_COUNT).fill(0));
   const [routing, setRoutingState] = useState<Routing>(DEFAULT_ROUTING);
+  const [notice, setNotice] = useState(''); // short page-level message that survives project switches
   // per-source load state, so the UI can show loading / errors instead of silently failing
   const [status, setStatus] = useState<Record<string, { state: 'loading' | 'ready' | 'error'; error?: string }>>({});
   const setSt = (id: string, state: 'loading' | 'ready' | 'error', error?: string) => setStatus((x) => ({ ...x, [id]: { state, error } }));
@@ -368,6 +370,35 @@ export function useStudio() {
     return KIT.length;
   }
 
+  // ---- Soundbo packs ----
+  /** Add a decoded pack as sounds. into: 'new' makes a soundboard named after the pack; 'current' adds groups to this board. */
+  async function importPack(pack: ParsedPack, into: 'new' | 'current') {
+    const target = into === 'current' && project?.kind === 'board' ? project : await createProject('board', pack.name);
+    const srcs: Source[] = [], made: Sample[] = [];
+    pack.sounds.forEach((x, i) => {
+      const src: Source = { id: uid(), name: x.name, kind: 'audio', pcm: x.pcm, projectId: target.id };
+      const len = x.pcm.ch[0].byteLength / 2 / x.pcm.sr;
+      srcs.push(src);
+      made.push({ id: uid(), sourceId: src.id, name: x.name, start: 0, end: len, gain: x.gain, color: COLORS[i % COLORS.length], projectId: target.id });
+    });
+    for (const x of srcs) { await loadSource(x); await db.put('sources', x.id, x); }
+    await Promise.all(made.map((m) => db.put('samples', m.id, m)));
+    setSources((x) => [...x, ...srcs]);
+    setStatus((x) => ({ ...x, ...Object.fromEntries(srcs.map((y) => [y.id, { state: 'ready' as const }])) }));
+    setSamples((x) => [...x, ...made]);
+    const clips = made.filter((_, i) => pack.sounds[i].group === 'clips').map((m) => m.id);
+    const other = made.filter((_, i) => pack.sounds[i].group === 'other').map((m) => m.id);
+    const groups: Group[] = [
+      ...(clips.length ? [{ id: uid(), name: into === 'new' ? 'Soundboard' : pack.name, collapsed: false, items: clips }] : []),
+      ...(other.length ? [{ id: uid(), name: into === 'new' ? 'Other sounds' : `${pack.name}: other`, collapsed: true, items: other }] : []),
+    ];
+    // a fresh board starts with an empty "Favourites" group; replace it with the pack's groups
+    updateProject(target.id, (p) => ({ ...p, groups: into === 'new' ? groups : [...p.groups, ...groups] }));
+    if (target.id !== project?.id) openProject(target.id);
+    setNotice(`Imported ${made.length} sound${made.length === 1 ? '' : 's'} from ${pack.name}` + (pack.failed.length ? `. Skipped ${pack.failed.length} that couldn't be read: ${pack.failed.join(', ')}` : ''));
+    return made.length;
+  }
+
   // ---- scenes ----
   function stopScene() {
     cancel.current?.();
@@ -422,7 +453,7 @@ export function useStudio() {
     setSettings, toggleStep, setPattern, startSeq, stopSeq, patternToScene, toggleKeys, loadKit, addSamples,
     openProject, createProject, renameProject, duplicateProject, deleteProject,
     addGroup, renameGroup, toggleGroup, removeGroup, moveGroup, addToGroup, removeFromBoard, moveItem, shiftItem,
-    setRouting, ensureRouting,
+    setRouting, ensureRouting, importPack, notice, setNotice,
   };
 }
 

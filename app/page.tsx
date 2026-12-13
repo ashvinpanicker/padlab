@@ -37,6 +37,7 @@ export default function Home() {
   // switching project: land on its main tab
   useEffect(() => { setTab(kind === 'board' ? 'board' : 'pads'); setTarget(undefined); }, [s.project?.id]);
 
+  useEffect(() => { if (!s.notice) return; const t = setTimeout(() => s.setNotice(''), 7000); return () => clearTimeout(t); }, [s.notice]);
   const stopEverything = () => { stopAll(); s.stopScene(); s.stopSeq(); window.dispatchEvent(new Event('padlab:stopall')); };
 
   return (
@@ -100,6 +101,15 @@ export default function Home() {
           </AnimatePresence>
         )}
       </div>
+
+      <AnimatePresence>
+        {s.notice && (
+          <motion.button initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 12 }} onClick={() => s.setNotice('')}
+            className="fixed z-50 bottom-20 inset-x-4 mx-auto max-w-md rounded-2xl bg-white text-black text-sm px-4 py-3 shadow-xl text-left">
+            {s.notice}
+          </motion.button>
+        )}
+      </AnimatePresence>
 
       <nav className="fixed bottom-0 inset-x-0 z-40 bg-zinc-950/90 backdrop-blur border-t border-white/5 pb-[env(safe-area-inset-bottom)]">
         <div className="mx-auto max-w-xl grid" style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}>
