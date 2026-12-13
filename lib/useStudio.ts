@@ -1,18 +1,34 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { db } from './db';
-import { KIT, audioCtx, click, decodeSource, forgetBuffer, makeKitWav, playScene, playSample, startClock, warm } from './audio';
 import {
-  COLORS, DEFAULT_SETTINGS, PAD_COUNT, STEPS, type Pattern, type Sample, type Scene, type SceneEvent, type Settings, type Source, uid,
+  KIT, applyRouting, audioCtx, click, decodeSource, forgetBuffer, makeKitWav, playScene, playSample, startClock, stopSample, warm,
+} from './audio';
+import {
+  COLORS, DEFAULT_ROUTING, DEFAULT_SETTINGS, PAD_COUNT, STEPS, newProject, uid,
+  type Group, type Pattern, type Project, type Routing, type Sample, type Scene, type SceneEvent, type Settings, type Source, type Target,
 } from './types';
 
+const EMPTY_PADS: (string | null)[] = Array(PAD_COUNT).fill(null);
+
 export function useStudio() {
+  // shared library
   const [sources, setSources] = useState<Source[]>([]);
   const [samples, setSamples] = useState<Sample[]>([]);
-  const [scenes, setScenes] = useState<Scene[]>([]);
-  const [pads, setPads] = useState<(string | null)[]>(Array(PAD_COUNT).fill(null));
+  const [allScenes, setScenes] = useState<Scene[]>([]);
+  // projects
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [currentId, setCurrentId] = useState('');
   const [ready, setReady] = useState(false);
   const [hits, setHits] = useState<number[]>(Array(PAD_COUNT).fill(0));
+  const [routing, setRoutingState] = useState<Routing>(DEFAULT_ROUTING);
+
+  const project = projects.find((p) => p.id === currentId) ?? projects[0];
+  const pads = project?.pads ?? EMPTY_PADS;
+  const pattern = project?.pattern ?? {};
+  const settings = project?.settings ?? DEFAULT_SETTINGS;
+  const groups = project?.groups ?? [];
+  const scenes = useMemo(() => allScenes.filter((s) => s.projectId === project?.id), [allScenes, project?.id]);
 
   // recording
   const [recording, setRecording] = useState(false);
@@ -25,11 +41,9 @@ export function useStudio() {
 
   const byId = useMemo(() => Object.fromEntries(samples.map((s) => [s.id, s])), [samples]);
 
-  // tempo, sequencer, keys mode
-  const [settings, setSettingsState] = useState<Settings>(DEFAULT_SETTINGS);
-  const [pattern, setPatternState] = useState<Pattern>({});
-  const [seqStep, setSeqStep] = useState<number | null>(null); // playing step, null = stopped
-  const [keysPad, setKeysPad] = useState<number | null>(null); // pad whose sample is played chromatically
+  // sequencer, keys mode
+  const [seqStep, setSeqStep] = useState<number | null>(null);
+  const [keysPad, setKeysPad] = useState<number | null>(null);
   const lastPad = useRef<number | null>(null);
   const clocks = useRef<{ rec?: () => void; seq?: () => void }>({});
 
@@ -37,36 +51,138 @@ export function useStudio() {
   const live = useRef({ pads, byId, pattern, settings });
   live.current = { pads, byId, pattern, settings };
 
+  // ---- load + one-time migration from the single-set version ----
   useEffect(() => {
     (async () => {
-      const [src, smp, scn, p, st, pt] = await Promise.all([
-        db.all<Source>('sources'), db.all<Sample>('samples'), db.all<Scene>('scenes'), db.get<(string | null)[]>('meta', 'pads'),
-        db.get<Settings>('meta', 'settings'), db.get<Pattern>('meta', 'pattern'),
+      const [src, smp, scn, prj, cur, rt] = await Promise.all([
+        db.all<Source>('sources'), db.all<Sample>('samples'), db.all<Scene>('scenes'), db.all<Project>('projects'),
+        db.get<string>('meta', 'current'), db.get<Routing>('meta', 'routing'),
       ]);
+      let list = prj;
+      if (!list.length) {
+        const [oldPads, oldPattern, oldSettings] = await Promise.all([
+          db.get<(string | null)[]>('meta', 'pads'), db.get<Pattern>('meta', 'pattern'), db.get<Settings>('meta', 'settings'),
+        ]);
+        const first = newProject('beat', smp.length ? 'My first set' : 'Untitled beat', {
+          pads: oldPads ?? EMPTY_PADS, pattern: oldPattern ?? {}, settings: { ...DEFAULT_SETTINGS, ...oldSettings },
+        });
+        list = [first];
+        await db.put('projects', first.id, first);
+        for (const x of scn) if (!x.projectId) { x.projectId = first.id; await db.put('scenes', x.id, x); }
+        for (const x of smp) if (!x.projectId) { x.projectId = first.id; await db.put('samples', x.id, x); }
+        for (const x of src) if (!x.projectId) { x.projectId = first.id; await db.put('sources', x.id, x); }
+      }
+      list.sort((a, b) => b.updatedAt - a.updatedAt);
       setSources(src); setSamples(smp); setScenes(scn.sort((a, b) => b.createdAt - a.createdAt));
-      if (p) setPads(p);
-      if (st) setSettingsState({ ...DEFAULT_SETTINGS, ...st });
-      if (pt) setPatternState(pt);
+      setProjects(list);
+      setCurrentId(list.some((p) => p.id === cur) ? cur! : list[0].id);
+      if (rt) setRoutingState({ ...DEFAULT_ROUTING, ...rt });
       setReady(true);
-      // decode lazily in background
       src.forEach((x) => decodeSource(x.id, x.blob).then(() => smp.filter((m) => m.sourceId === x.id).forEach(warm)).catch(() => {}));
     })();
   }, []);
 
-  const savePads = (p: (string | null)[]) => { setPads(p); db.put('meta', 'pads', p); };
+  // ---- project helpers ----
+  const updateProject = useCallback((id: string, fn: (p: Project) => Project) => {
+    setProjects((ps) => ps.map((p) => {
+      if (p.id !== id) return p;
+      const n = { ...fn(p), updatedAt: Date.now() };
+      db.put('projects', n.id, n);
+      return n;
+    }));
+  }, []);
+  const updateCurrent = (fn: (p: Project) => Project) => project && updateProject(project.id, fn);
+  const updateAll = (fn: (p: Project) => Project) => projects.forEach((p) => updateProject(p.id, fn));
 
+  function openProject(id: string) {
+    stopSeq(); stopScene(); setKeysPad(null);
+    setCurrentId(id);
+    db.put('meta', 'current', id);
+  }
+  async function createProject(kind: Project['kind'], name?: string) {
+    const n = projects.filter((p) => p.kind === kind).length + 1;
+    const p = newProject(kind, name ?? (kind === 'beat' ? `Beat ${n}` : `Soundboard ${n}`));
+    await db.put('projects', p.id, p);
+    setProjects((x) => [p, ...x]);
+    openProject(p.id);
+    return p;
+  }
+  const renameProject = (id: string, name: string) => updateProject(id, (p) => ({ ...p, name }));
+  async function duplicateProject(id: string) {
+    const src = projects.find((p) => p.id === id);
+    if (!src) return;
+    const copy: Project = { ...structuredClone(src), id: uid(), name: `${src.name} copy`, createdAt: Date.now(), updatedAt: Date.now() };
+    copy.groups = copy.groups.map((g) => ({ ...g, id: uid() }));
+    await db.put('projects', copy.id, copy);
+    const copiedScenes = allScenes.filter((x) => x.projectId === id).map((x) => ({ ...x, id: uid(), projectId: copy.id }));
+    await Promise.all(copiedScenes.map((x) => db.put('scenes', x.id, x)));
+    setScenes((x) => [...copiedScenes, ...x]);
+    setProjects((x) => [copy, ...x]);
+  }
+  async function deleteProject(id: string) {
+    const dead = allScenes.filter((x) => x.projectId === id);
+    await Promise.all([db.del('projects', id), ...dead.map((x) => db.del('scenes', x.id))]);
+    setScenes((x) => x.filter((y) => y.projectId !== id));
+    const rest = projects.filter((p) => p.id !== id);
+    setProjects(rest);
+    if (id === project?.id) rest.length ? openProject(rest[0].id) : await createProject('beat');
+  }
+
+  const savePads = (p: (string | null)[]) => updateCurrent((x) => ({ ...x, pads: p }));
   const flash = (pad: number) => setHits((h) => h.map((v, i) => (i === pad ? v + 1 : v)));
-
-  const setSettings = (p: Partial<Settings>) => setSettingsState((s) => { const n = { ...s, ...p }; db.put('meta', 'settings', n); return n; });
-  const setPattern = (p: Pattern) => { setPatternState(p); db.put('meta', 'pattern', p); };
+  const setSettings = (p: Partial<Settings>) => updateCurrent((x) => ({ ...x, settings: { ...x.settings, ...p } }));
+  const setPattern = (p: Pattern) => updateCurrent((x) => ({ ...x, pattern: p }));
   const toggleStep = (pad: number, step: number) => {
     const row = [...(pattern[pad] ?? Array(STEPS).fill(false))];
     row[step] = !row[step];
     setPattern({ ...pattern, [pad]: row });
   };
 
+  // ---- soundboard groups ----
+  const setGroups = (fn: (g: Group[]) => Group[]) => updateCurrent((x) => ({ ...x, groups: fn(x.groups) }));
+  const addGroup = (name = `Group ${groups.length + 1}`) => { const g = { id: uid(), name, collapsed: false, items: [] }; setGroups((gs) => [...gs, g]); return g.id; };
+  const renameGroup = (id: string, name: string) => setGroups((gs) => gs.map((g) => (g.id === id ? { ...g, name } : g)));
+  const toggleGroup = (id: string) => setGroups((gs) => gs.map((g) => (g.id === id ? { ...g, collapsed: !g.collapsed } : g)));
+  const removeGroup = (id: string) => setGroups((gs) => gs.filter((g) => g.id !== id));
+  const moveGroup = (id: string, dir: -1 | 1) => setGroups((gs) => {
+    const i = gs.findIndex((g) => g.id === id), j = i + dir;
+    if (i < 0 || j < 0 || j >= gs.length) return gs;
+    const n = [...gs]; [n[i], n[j]] = [n[j], n[i]]; return n;
+  });
+  const addToGroup = (gid: string, ids: string[]) => setGroups((gs) => gs.map((g) => (g.id === gid ? { ...g, collapsed: false, items: [...g.items, ...ids.filter((i) => !g.items.includes(i))] } : g)));
+  const removeFromBoard = (sid: string) => setGroups((gs) => gs.map((g) => ({ ...g, items: g.items.filter((i) => i !== sid) })));
+  const moveItem = (sid: string, gid: string) => setGroups((gs) => gs.map((g) => ({
+    ...g, items: g.id === gid ? (g.items.includes(sid) ? g.items : [...g.items, sid]) : g.items.filter((i) => i !== sid),
+  })));
+  const shiftItem = (sid: string, dir: -1 | 1) => setGroups((gs) => gs.map((g) => {
+    const i = g.items.indexOf(sid), j = i + dir;
+    if (i < 0 || j < 0 || j >= g.items.length) return g;
+    const items = [...g.items]; [items[i], items[j]] = [items[j], items[i]]; return { ...g, items };
+  }));
+
+  /** Put sample ids into the current project: beat → empty pads from `pad`, board → a group. Returns how many were placed. */
+  function place(ids: string[], t: Target = {}) {
+    if (!project || !ids.length) return 0;
+    if (project.kind === 'board') {
+      let gid = t.group ?? project.groups[0]?.id;
+      if (!gid) gid = addGroup('Sounds');
+      // updating via setGroups keeps order even if addGroup ran in this same tick
+      setGroups((gs) => gs.map((g) => (g.id === gid ? { ...g, collapsed: false, items: [...g.items.filter((i) => !ids.includes(i)), ...ids] } : { ...g, items: g.items.filter((i) => !ids.includes(i)) })));
+      return ids.length;
+    }
+    const next = [...project.pads];
+    let k = 0;
+    if (ids.length === 1 && t.pad != null && t.pad >= 0) { next[t.pad] = ids[0]; k = 1; }
+    else for (let n = 0; n < next.length && k < ids.length; n++) {
+      const i = ((t.pad ?? 0) + n) % next.length;
+      if (!next[i]) next[i] = ids[k++];
+    }
+    savePads(next);
+    return k;
+  }
+
+  // ---- pads ----
   const hitPad = useCallback((pad: number) => {
-    // keys mode: every pad plays the chosen sample, pad N = +N semitones
     const keySample = keysPad !== null && pads[keysPad] ? byId[pads[keysPad]!] : null;
     const id = keySample ? keySample.id : pads[pad];
     const s = id && byId[id];
@@ -78,7 +194,15 @@ export function useStudio() {
     if (recording) recEvents.current.push({ t: audioCtx().currentTime - recStart.current, sampleId: s.id, pad, ...(semis ? { semis } : {}) });
   }, [pads, byId, recording, keysPad]);
 
-  /** Toggle keys mode using the last pad you hit. Returns false if nothing to play. */
+  /** Soundboard tap: play, or stop if it's already playing. Returns true if it started. */
+  function toggleSound(id: string) {
+    const s = byId[id];
+    if (!s) return false;
+    if (stopSample(id)) return false;
+    playSample(s);
+    return true;
+  }
+
   function toggleKeys() {
     if (keysPad !== null) return setKeysPad(null), true;
     const p = lastPad.current;
@@ -87,13 +211,20 @@ export function useStudio() {
     return true;
   }
 
+  // ---- library ----
   async function addSource(file: File) {
-    const src: Source = { id: uid(), name: file.name.replace(/\.[^.]+$/, ''), blob: file, kind: file.type.startsWith('video') ? 'video' : 'audio' };
-    await decodeSource(src.id, file); // throws if the browser can't read the audio
+    const src: Source = { id: uid(), name: file.name.replace(/\.[^.]+$/, ''), blob: file, kind: file.type.startsWith('video') ? 'video' : 'audio', projectId: project?.id };
+    await decodeSource(src.id, file);
     await db.put('sources', src.id, src);
     setSources((x) => [...x, src]);
     return src;
   }
+
+  const forgetSamples = (dead: string[]) => updateAll((p) => ({
+    ...p,
+    pads: p.pads.map((x) => (x && dead.includes(x) ? null : x)),
+    groups: p.groups.map((g) => ({ ...g, items: g.items.filter((i) => !dead.includes(i)) })),
+  }));
 
   async function removeSource(id: string) {
     const dead = samples.filter((s) => s.sourceId === id).map((s) => s.id);
@@ -101,26 +232,44 @@ export function useStudio() {
     forgetBuffer(id);
     setSources((x) => x.filter((s) => s.id !== id));
     setSamples((x) => x.filter((s) => s.sourceId !== id));
-    savePads(pads.map((p) => (p && dead.includes(p) ? null : p)));
+    forgetSamples(dead);
   }
 
-  async function saveSample(s: Omit<Sample, 'id' | 'color'> & { id?: string; color?: string }, pad: number | null) {
-    const full: Sample = { color: COLORS[samples.length % COLORS.length], ...s, id: s.id ?? uid() } as Sample;
+  async function saveSample(s: Omit<Sample, 'id' | 'color'> & { id?: string; color?: string }, t: Target = {}) {
+    const full: Sample = { color: COLORS[samples.length % COLORS.length], projectId: project?.id, ...s, id: s.id ?? uid() } as Sample;
     await db.put('samples', full.id, full);
     warm(full);
     setSamples((x) => [...x.filter((y) => y.id !== full.id), full]);
-    if (pad !== null) savePads(pads.map((p, i) => (i === pad ? full.id : p)));
+    if (project?.kind === 'board' ? t.group : t.pad != null && t.pad >= 0) place([full.id], t);
     return full;
+  }
+
+  /** Save several new samples and place them in the current project. Returns how many were placed. */
+  async function addSamples(made: Sample[], t: Target = {}) {
+    made = made.map((m) => ({ projectId: project?.id, ...m }));
+    await Promise.all(made.map((m) => db.put('samples', m.id, m)));
+    made.forEach(warm);
+    setSamples((x) => [...x, ...made]);
+    return place(made.map((m) => m.id), t);
   }
 
   async function removeSample(id: string) {
     await db.del('samples', id);
     setSamples((x) => x.filter((s) => s.id !== id));
-    savePads(pads.map((p) => (p === id ? null : p)));
+    forgetSamples([id]);
   }
 
   const assignPad = (pad: number, sampleId: string | null) => savePads(pads.map((p, i) => (i === pad ? sampleId : p)));
 
+  /** Where a sample sits in the current project, for labels. */
+  function placeOf(id: string) {
+    if (!project) return '';
+    if (project.kind === 'board') return project.groups.find((g) => g.items.includes(id))?.name ?? '';
+    const i = project.pads.indexOf(id);
+    return i >= 0 ? `pad ${i + 1}` : '';
+  }
+
+  // ---- recording ----
   function startRec() {
     stopScene();
     recEvents.current = [];
@@ -135,9 +284,8 @@ export function useStudio() {
     const events = recEvents.current;
     if (!events.length) return null;
     const end = audioCtx().currentTime - recStart.current;
-    let evs = events, shift = events[0].t, duration = end - shift; // free timing: trim leading silence
+    let evs = events, shift = events[0].t, duration = end - shift;
     if (settings.snap) {
-      // snap to 16ths, start on the bar of the first hit, round length up to whole bars so it loops tight
       const sixteenth = 60 / settings.bpm / 4, bar = sixteenth * STEPS;
       evs = events.map((e) => ({ ...e, t: Math.max(0, Math.round(e.t / sixteenth) * sixteenth) }));
       shift = Math.floor(evs[0].t / bar) * bar;
@@ -147,7 +295,7 @@ export function useStudio() {
   }
 
   async function saveScene(events: SceneEvent[], duration: number, name = `Scene ${scenes.length + 1}`) {
-    const scene: Scene = { id: uid(), name, createdAt: Date.now(), duration, events };
+    const scene: Scene = { id: uid(), name, createdAt: Date.now(), duration, events, projectId: project?.id };
     await db.put('scenes', scene.id, scene);
     setScenes((x) => [scene, ...x]);
     return scene;
@@ -176,7 +324,6 @@ export function useStudio() {
   function stopSeq() { clocks.current.seq?.(); clocks.current.seq = undefined; setSeqStep(null); }
   useEffect(() => () => { clocks.current.seq?.(); clocks.current.rec?.(); }, []);
 
-  /** Freeze the pattern into a 1-bar scene (loops in Scenes, exports to WAV). */
   function patternToScene() {
     const sixteenth = 60 / settings.bpm / 4, events: SceneEvent[] = [];
     for (let st = 0; st < STEPS; st++)
@@ -188,9 +335,9 @@ export function useStudio() {
   }
 
   // ---- built-in drum kit ----
-  async function loadKit() {
+  async function loadKit(t: Target = {}) {
     const { blob, hits } = await makeKitWav();
-    const src: Source = { id: uid(), name: 'Drum kit', blob, kind: 'audio' };
+    const src: Source = { id: uid(), name: 'Drum kit', blob, kind: 'audio', projectId: project?.id };
     await decodeSource(src.id, blob);
     await db.put('sources', src.id, src);
     const made: Sample[] = hits.map((h, i) => ({
@@ -198,25 +345,11 @@ export function useStudio() {
       ...(h.name.includes('hat') || h.name === 'Hat' ? { fx: { choke: true } } : {}),
     }));
     setSources((x) => [...x, src]);
-    await addSamples(made);
+    await addSamples(made, t);
     return KIT.length;
   }
 
-  /** Save several samples at once and drop them on empty pads (from `from` onward, then wrap). Returns how many got a pad. */
-  async function addSamples(made: Sample[], from = 0) {
-    await Promise.all(made.map((m) => db.put('samples', m.id, m)));
-    made.forEach(warm);
-    const next = [...pads];
-    let k = 0;
-    for (let n = 0; n < next.length && k < made.length; n++) {
-      const i = (from + n) % next.length;
-      if (!next[i]) next[i] = made[k++].id;
-    }
-    setSamples((x) => [...x, ...made]);
-    savePads(next);
-    return k;
-  }
-
+  // ---- scenes ----
   function stopScene() {
     cancel.current?.();
     cancel.current = null;
@@ -248,12 +381,29 @@ export function useStudio() {
     setScenes((x) => x.filter((s) => s.id !== id));
   }
 
+  // ---- audio output (Discord etc.) ----
+  async function setRouting(r: Routing) {
+    setRoutingState(r);
+    db.put('meta', 'routing', r);
+    await applyRouting(r);
+  }
+  // browsers only allow output switching after a user gesture, so re-apply a saved route on the first tap
+  const routed = useRef(false);
+  function ensureRouting() {
+    if (routed.current || !routing.outputId) return;
+    routed.current = true;
+    applyRouting(routing).catch(() => {});
+  }
+
   return {
     ready, sources, samples, scenes, pads, hits, byId, recording, playingId,
-    settings, pattern, seqStep, keysPad,
-    hitPad, addSource, removeSource, saveSample, removeSample, assignPad,
+    settings, pattern, seqStep, keysPad, projects, project, groups, routing,
+    hitPad, toggleSound, addSource, removeSource, saveSample, removeSample, assignPad, placeOf, place,
     startRec, stopRec, startScene, stopScene, updateScene, removeScene,
     setSettings, toggleStep, setPattern, startSeq, stopSeq, patternToScene, toggleKeys, loadKit, addSamples,
+    openProject, createProject, renameProject, duplicateProject, deleteProject,
+    addGroup, renameGroup, toggleGroup, removeGroup, moveGroup, addToGroup, removeFromBoard, moveItem, shiftItem,
+    setRouting, ensureRouting,
   };
 }
 

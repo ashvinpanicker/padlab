@@ -1,4 +1,4 @@
-export type Source = { id: string; name: string; blob: Blob; kind: 'audio' | 'video' };
+export type Source = { id: string; name: string; blob: Blob; kind: 'audio' | 'video'; projectId?: string };
 
 export type Sample = {
   id: string;
@@ -9,6 +9,7 @@ export type Sample = {
   color: string;
   gain: number;
   fx?: Partial<Fx>; // older samples have none → defaults
+  projectId?: string; // project it was made in (the library itself is shared)
 };
 
 export type Fx = {
@@ -46,6 +47,7 @@ export type Scene = {
   createdAt: number;
   duration: number;
   events: SceneEvent[];
+  projectId?: string;
 };
 
 export const PAD_COUNT = 16;
@@ -60,3 +62,30 @@ export const STEPS = 16;
 export type Pattern = Record<number, boolean[]>; // pad index -> 16 steps
 export type Settings = { bpm: number; click: boolean; snap: boolean };
 export const DEFAULT_SETTINGS: Settings = { bpm: 90, click: true, snap: true };
+
+// ---- projects ----
+// A project is one song or one setup. Beat projects: 16 pads + sequencer + scenes.
+// Soundboards: unlimited pads in collapsible groups (e.g. a Discord board).
+export type Group = { id: string; name: string; collapsed: boolean; items: string[] }; // items: sample ids
+export type Project = {
+  id: string;
+  name: string;
+  kind: 'beat' | 'board';
+  createdAt: number;
+  updatedAt: number;
+  pads: (string | null)[];
+  pattern: Pattern;
+  settings: Settings;
+  groups: Group[];
+};
+export type Target = { pad?: number | null; group?: string | null }; // where a new sample lands
+
+export const newProject = (kind: Project['kind'], name: string, base?: Partial<Project>): Project => ({
+  id: uid(), name, kind, createdAt: Date.now(), updatedAt: Date.now(),
+  pads: Array(PAD_COUNT).fill(null), pattern: {}, settings: DEFAULT_SETTINGS,
+  groups: kind === 'board' ? [{ id: uid(), name: 'Favourites', collapsed: false, items: [] }] : [],
+  ...base,
+});
+
+export type Routing = { outputId: string; monitor: boolean; mic: boolean; micId: string }; // outputId '' = normal speakers
+export const DEFAULT_ROUTING: Routing = { outputId: '', monitor: true, mic: false, micId: '' };

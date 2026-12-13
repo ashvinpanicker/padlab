@@ -85,7 +85,7 @@ function Transport({ s, editing, setEditing }: { s: Studio; editing: boolean; se
   const toggle = async () => {
     if (!s.recording) return s.startRec();
     const sc = await s.stopRec();
-    setMsg(sc ? `Saved “${sc.name}” → Scenes` : 'Nothing recorded — hit some pads');
+    setMsg(sc ? `Saved “${sc.name}” → Scenes` : 'Nothing recorded. Hit some pads first');
     setTimeout(() => setMsg(''), 2200);
   };
   useEffect(() => {

@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { audioCtx, getBuffer, peaks, playSample, voiceLength } from '@/lib/audio';
 import { peakOf, trimSilence } from '@/lib/dsp';
-import { COLORS, DEFAULT_FX, PAD_COUNT, fxOf, uid, type Fx, type Sample, type Source } from '@/lib/types';
+import { COLORS, DEFAULT_FX, PAD_COUNT, fxOf, uid, type Fx, type Sample, type Source, type Target } from '@/lib/types';
 import type { Studio } from '@/lib/useStudio';
 import { EffectsPanel, SoundPanel, fadeFmt } from './SoundPanels';
 import { Chip, Group, Segmented, Slider } from './ui';
@@ -11,7 +11,8 @@ import { Chip, Group, Segmented, Slider } from './ui';
 const BINS = 480;
 type Tab = 'trim' | 'sound' | 'fx' | 'chop';
 
-export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; source: Source; sample?: Sample; onDone: () => void }) {
+export default function ClipEditor({ s, source, sample, onDone, target }: { s: Studio; source: Source; sample?: Sample; onDone: () => void; target?: Target }) {
+  const board = s.project?.kind === 'board';
   const buf = getBuffer(source.id);
   const dur = buf?.duration ?? 0;
   const [start, setStart] = useState(sample?.start ?? 0);
@@ -19,7 +20,11 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
   const [name, setName] = useState(sample?.name ?? `${source.name} ${s.samples.filter((x) => x.sourceId === source.id).length + 1}`);
   const [gain, setGain] = useState(sample?.gain ?? 1);
   const [color, setColor] = useState(sample?.color ?? COLORS[s.samples.length % COLORS.length]);
-  const [pad, setPad] = useState<number | null>(sample ? s.pads.indexOf(sample.id) : s.pads.indexOf(null));
+  const [pad, setPad] = useState<number | null>(target?.pad ?? (sample ? s.pads.indexOf(sample.id) : s.pads.indexOf(null)));
+  const [group, setGroup] = useState<string | null>(
+    target?.group ?? (sample ? s.groups.find((g) => g.items.includes(sample.id))?.id ?? null : s.groups[0]?.id ?? null),
+  );
+  const where = (): Target => (board ? { group } : { pad: pad !== null && pad >= 0 ? pad : null });
   const [fx, setFx] = useState<Fx>(sample ? fxOf(sample) : DEFAULT_FX);
   const [tab, setTab] = useState<Tab>('trim');
   const [head, setHead] = useState<number | null>(null);
@@ -146,14 +151,14 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
       id: uid(), sourceId: source.id, name: `${name.trim() || 'Chop'} ${i + 1}`,
       start: start + i * step, end: start + (i + 1) * step, gain, color, fx,
     }));
-    const placed = await s.addSamples(made, pad !== null && pad >= 0 ? pad : 0);
-    flashNote(placed < slices ? `${slices} slices saved, ${placed} on pads (no more empty pads)` : `${slices} slices on pads`);
+    const placed = await s.addSamples(made, board ? { group } : { pad: pad !== null && pad >= 0 ? pad : 0 });
+    flashNote(placed < slices ? `${slices} slices saved, ${placed} on pads (no more empty pads)` : board ? `${slices} slices added` : `${slices} slices on pads`);
     setTimeout(onDone, 700);
   }
 
   async function save(asNew = false) {
     stopPreview();
-    await s.saveSample({ id: asNew ? undefined : sample?.id, sourceId: source.id, name: name.trim() || 'Sample', start, end, gain, color, fx }, pad !== null && pad >= 0 ? pad : null);
+    await s.saveSample({ id: asNew ? undefined : sample?.id, sourceId: source.id, name: name.trim() || 'Sample', start, end, gain, color, fx }, where());
     onDone();
   }
 
@@ -161,6 +166,7 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
 
   const pct = (t: number) => `${((t - v0) / (v1 - v0)) * 100}%`;
   const freePads = s.pads.filter((p) => !p).length;
+  const groupName = s.groups.find((g) => g.id === group)?.name;
   const outLen = voiceLength(draft());
 
   return (
@@ -238,7 +244,7 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
           {tab === 'fx' && <EffectsPanel fx={fx} set={set} setAll={setFx} />}
           {tab === 'chop' && (
             <div className="flex flex-col gap-6">
-              <Group title="Slice into pads" hint={`${freePads} empty pads`}>
+              <Group title="Slice into pads" hint={board ? (groupName ? `into ${groupName}` : '') : `${freePads} empty pads`}>
                 <p className="text-sm text-zinc-400">Splits the selection into equal slices, each on its own pad. Great for drum loops and vocal phrases.</p>
                 <div className="grid grid-cols-4 gap-2">
                   {[2, 4, 8, 16].map((n) => (
@@ -256,7 +262,7 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
         </motion.div>
       </AnimatePresence>
 
-      <Group title="Name & pad">
+      <Group title={board ? 'Name & group' : 'Name & pad'}>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Sample name"
           className="h-11 px-3 rounded-xl bg-zinc-900 outline-none focus:ring-2 ring-white/20 text-base" />
         <div className="flex gap-2.5">
@@ -265,6 +271,12 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
               className={`size-7 rounded-full ${c === color ? 'ring-2 ring-white ring-offset-2 ring-offset-zinc-900' : ''}`} style={{ background: c }} />
           ))}
         </div>
+        {board ? (
+          <div className="flex flex-wrap gap-1.5">
+            {s.groups.map((g) => <Chip key={g.id} on={group === g.id} onClick={() => setGroup(group === g.id ? null : g.id)}>{g.name}</Chip>)}
+            {!s.groups.length && <p className="text-xs text-zinc-500">Saved to the library. Add a group on the board to place it.</p>}
+          </div>
+        ) : (
         <div className="grid grid-cols-8 gap-1.5">
           {Array.from({ length: PAD_COUNT }, (_, i) => (
             <button key={i} onClick={() => setPad(pad === i ? null : i)}
@@ -273,6 +285,7 @@ export default function ClipEditor({ s, source, sample, onDone }: { s: Studio; s
             </button>
           ))}
         </div>
+        )}
       </Group>
 
       {/* sticky save bar */}

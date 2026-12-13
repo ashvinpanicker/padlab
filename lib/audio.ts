@@ -5,11 +5,20 @@ export { peaks } from './dsp';
 let ctx: AudioContext | null = null;
 const buffers = new Map<string, AudioBuffer>(); // sourceId -> decoded audio
 
+let master: GainNode | null = null; // everything you play goes through here, so it can be sent elsewhere (Discord)
+
 export function audioCtx() {
-  if (!ctx) ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+  if (!ctx) {
+    ctx = new (window.AudioContext || (window as any).webkitAudioContext)({ latencyHint: 'interactive' });
+    master = ctx.createGain();
+    master.connect(ctx.destination);
+  }
   if (ctx.state === 'suspended') ctx.resume();
   return ctx;
 }
+
+/** Output node for a context: the routable master bus live, plain destination when rendering offline. */
+const bus = (c: BaseAudioContext): AudioNode => (c === ctx && master ? master : c.destination);
 
 export async function decodeSource(id: string, blob: Blob) {
   if (buffers.has(id)) return buffers.get(id)!;
@@ -49,6 +58,7 @@ export const forgetBuffer = (sourceId: string) => buffers.delete(sourceId);
 type Voice = { src: AudioBufferSourceNode; out: AudioNode[] };
 const active = new Set<Voice>();
 const lastVoice = new Map<string, Voice>(); // for choke
+const bySample = new Map<string, Set<Voice>>(); // for soundboard tap-to-stop
 const reverbs = new WeakMap<BaseAudioContext, ConvolverNode>();
 
 // Prepared buffers: the clipped region, reversed and/or time-stretched as needed. Small LRU cache.
@@ -85,7 +95,7 @@ function reverbBus(c: BaseAudioContext) {
     }
     const conv = c.createConvolver();
     conv.buffer = ir;
-    conv.connect(c.destination);
+    conv.connect(bus(c));
     reverbs.set(c, conv);
   }
   return reverbs.get(c)!;
@@ -137,13 +147,13 @@ export function playSample(s: Sample, when = 0, c: BaseAudioContext = audioCtx()
   const pan = c.createStereoPanner();
   pan.pan.value = f.pan;
   chain(pan);
-  pan.connect(c.destination);
+  pan.connect(bus(c));
   const outs: AudioNode[] = [pan];
 
   if (f.delay > 0) {
     const send = c.createGain(), dl = c.createDelay(2), fb = c.createGain();
     send.gain.value = f.delay; dl.delayTime.value = f.delayTime; fb.gain.value = 0.4;
-    pan.connect(send).connect(dl).connect(c.destination);
+    pan.connect(send).connect(dl).connect(bus(c));
     dl.connect(fb).connect(dl);
     outs.push(send);
   }
@@ -163,12 +173,24 @@ export function playSample(s: Sample, when = 0, c: BaseAudioContext = audioCtx()
     if (prev) { try { prev.src.stop(t); } catch {} }
     lastVoice.set(s.id, v);
     active.add(v);
-    src.onended = () => setTimeout(() => active.delete(v), 3000); // keep tails stoppable a bit
+    if (!bySample.has(s.id)) bySample.set(s.id, new Set());
+    bySample.get(s.id)!.add(v);
+    src.onended = () => { bySample.get(s.id)?.delete(v); setTimeout(() => active.delete(v), 3000); }; // keep tails stoppable a bit
   }
   return src;
 }
 
+/** Stop every voice of one sample. Returns true if anything was playing. */
+export function stopSample(id: string) {
+  const set = bySample.get(id);
+  if (!set?.size) return false;
+  set.forEach((v) => { try { v.src.stop(); } catch {} v.out.forEach((o) => o.disconnect()); active.delete(v); });
+  set.clear();
+  return true;
+}
+
 export function stopAll() {
+  bySample.clear();
   active.forEach((v) => {
     try { v.src.stop(); } catch {}
     v.out.forEach((o) => o.disconnect()); // cut delay/reverb tails too
@@ -285,4 +307,65 @@ export async function makeKitWav() {
   osc('square', T(7), 540, 540, 0.01, bell); osc('square', T(7), 800, 800, 0.01, bell); // cowbell
   const out = await c.startRendering();
   return { blob: toWav(out), hits: KIT.map((name, i) => ({ name, start: i * gap, end: i * gap + gap - 0.02 })) };
+}
+
+// ---- output routing: send pads (plus your mic) to another device, e.g. BlackHole for Discord ----
+let streamDest: MediaStreamAudioDestinationNode | null = null;
+let monitor: GainNode | null = null;
+let sink: HTMLAudioElement | null = null;
+let mic: { stream: MediaStream; node: MediaStreamAudioSourceNode; id: string } | null = null;
+
+/** Chrome, Edge and Firefox on desktop can pick an output device. Safari and phones can't. */
+export const canRoute = () =>
+  typeof window !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype && !/iPhone|iPad|Android/i.test(navigator.userAgent);
+
+export async function listDevices() {
+  let all = await navigator.mediaDevices.enumerateDevices();
+  if (!all.some((d) => d.label)) {
+    // device names only show after mic permission
+    try { (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop()); } catch {}
+    all = await navigator.mediaDevices.enumerateDevices();
+  }
+  const clean = (k: MediaDeviceKind) => all.filter((d) => d.kind === k && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+  return { outputs: clean('audiooutput'), inputs: clean('audioinput') };
+}
+
+export async function applyRouting(r: { outputId: string; monitor: boolean; mic: boolean; micId: string }) {
+  const c = audioCtx();
+  master!.disconnect();
+  if (!r.outputId) {
+    master!.connect(c.destination);
+    sink?.pause();
+    stopMic();
+    return;
+  }
+  streamDest ??= c.createMediaStreamDestination();
+  monitor ??= c.createGain();
+  monitor.disconnect();
+  monitor.connect(c.destination);
+  monitor.gain.value = r.monitor ? 1 : 0;
+  master!.connect(streamDest);
+  master!.connect(monitor);
+  sink ??= new Audio();
+  sink.srcObject = streamDest.stream;
+  await (sink as HTMLAudioElement & { setSinkId(id: string): Promise<void> }).setSinkId(r.outputId);
+  await sink.play();
+
+  if (r.mic) {
+    if (!mic || mic.id !== r.micId) {
+      stopMic();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { deviceId: r.micId ? { exact: r.micId } : undefined, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const node = c.createMediaStreamSource(stream);
+      node.connect(streamDest); // mic goes to the output only, never to your own speakers
+      mic = { stream, node, id: r.micId };
+    }
+  } else stopMic();
+}
+
+function stopMic() {
+  mic?.node.disconnect();
+  mic?.stream.getTracks().forEach((t) => t.stop());
+  mic = null;
 }

@@ -13,7 +13,7 @@ export default function AddSound({ s, onFile }: { s: Studio; onFile: (files: Fil
   const input = useRef<HTMLInputElement>(null);
   const [mode, setMode] = useState<Mode>(null);
   const [canTab, setCanTab] = useState(false);
-  const hasKit = s.sources.some((x) => x.name === 'Drum kit');
+  const hasKit = s.sources.some((x) => x.name === 'Drum kit' && x.projectId === s.project?.id);
 
   // tab capture needs desktop Chrome/Edge/Firefox; iOS and Android browsers don't offer it
   useEffect(() => {

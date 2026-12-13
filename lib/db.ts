@@ -1,6 +1,6 @@
 // Tiny IndexedDB wrapper — everything stays on the device.
 const DB = 'padlab';
-const STORES = ['sources', 'samples', 'scenes', 'meta'] as const;
+const STORES = ['sources', 'samples', 'scenes', 'meta', 'projects'] as const;
 type Store = (typeof STORES)[number];
 
 let dbp: Promise<IDBDatabase> | null = null;
@@ -8,8 +8,8 @@ let dbp: Promise<IDBDatabase> | null = null;
 function open(): Promise<IDBDatabase> {
   if (dbp) return dbp;
   dbp = new Promise((res, rej) => {
-    const req = indexedDB.open(DB, 1);
-    req.onupgradeneeded = () => STORES.forEach((s) => req.result.createObjectStore(s));
+    const req = indexedDB.open(DB, 2); // v2 adds projects
+    req.onupgradeneeded = () => STORES.forEach((s) => { if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s); });
     req.onsuccess = () => res(req.result);
     req.onerror = () => rej(req.error);
   });
