@@ -72,9 +72,26 @@ async function pack(target) {
   catch { return fail(502, 'Could not reach that link.'); }
   if ([401, 403, 404].includes(res.status)) return fail(403, 'Couldn\'t open that link. In Google Drive, set the file to "Anyone with the link".');
   if (!res.ok) return fail(502, `The link returned ${res.status}.`);
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > MAX_PACK) return fail(413, 'Pack is larger than 200 MB.');
-  const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
-  if (head[0] !== 0x50 || head[1] !== 0x4b) return fail(415, 'That link didn\'t give a .zip file. In Google Drive, set the file to "Anyone with the link".');
-  return new Response(buf, { headers: { 'content-type': 'application/zip', 'cache-control': 'no-store' } });
+  if (Number(res.headers.get('content-length') || 0) > MAX_PACK) return fail(413, 'Pack is larger than 200 MB.');
+  // stream it through (Workers have ~128 MB of memory); peek at the first bytes to make sure it's a zip
+  const reader = res.body.getReader();
+  const first = await reader.read();
+  const head = first.value ?? new Uint8Array();
+  if (head[0] !== 0x50 || head[1] !== 0x4b) {
+    reader.cancel();
+    return fail(415, 'That link didn\'t give a .zip file. In Google Drive, set the file to "Anyone with the link".');
+  }
+  let seen = head.byteLength;
+  const body = new ReadableStream({
+    start(ctrl) { ctrl.enqueue(head); },
+    async pull(ctrl) {
+      const { done, value } = await reader.read();
+      if (done) return ctrl.close();
+      seen += value.byteLength;
+      if (seen > MAX_PACK) { reader.cancel(); return ctrl.error(new Error('too large')); }
+      ctrl.enqueue(value);
+    },
+    cancel() { reader.cancel(); },
+  });
+  return new Response(body, { headers: { 'content-type': 'application/zip', 'cache-control': 'no-store' } });
 }
