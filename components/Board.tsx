@@ -52,13 +52,16 @@ export default function Board({ s, onNewSound }: { s: Studio; onNewSound: (group
         const smp = s.byId[id];
         if (!smp) return null;
         const ms = playing[id];
+        const st = s.status[smp.sourceId]?.state;
         return (
           <motion.button key={id} layout onClick={() => tap(id)} whileTap={{ scale: 0.94 }}
             className={`relative h-20 rounded-2xl overflow-hidden text-left px-3 pt-2.5 border select-none ${edit ? 'border-dashed border-white/25' : 'border-white/5'} ${ms ? 'bg-zinc-800' : 'bg-zinc-900'}`}
             style={ms ? { boxShadow: `inset 0 0 0 1.5px ${smp.color}` } : undefined}>
             <span className="absolute left-0 top-0 bottom-0 w-1" style={{ background: smp.color }} />
             <span className="block text-[13px] leading-tight font-medium line-clamp-2 pr-1">{smp.name}</span>
-            <span className="absolute bottom-2 left-3 text-[10px] tabular-nums text-zinc-500">{voiceLength(smp).toFixed(1)}s</span>
+            <span className={`absolute bottom-2 left-3 text-[10px] tabular-nums ${st === 'error' ? 'text-rose-400' : 'text-zinc-500'}`}>
+              {st === 'error' ? 'failed to load' : st === 'loading' ? 'loading…' : `${voiceLength(smp).toFixed(1)}s`}
+            </span>
             {ms && (
               <motion.span key={runs[id]} className="absolute bottom-0 left-0 h-1" style={{ background: smp.color }}
                 initial={{ width: '0%' }} animate={{ width: '100%' }} transition={{ duration: ms / 1000, ease: 'linear' }} />

@@ -63,6 +63,15 @@ export default function Home() {
       </header>
 
       <div className={`flex-1 mx-auto w-full ${kind === 'board' && tab === 'board' ? 'max-w-3xl' : 'max-w-xl'} px-4 pt-4 pb-28`}>
+        {(() => {
+          const bad = s.sources.filter((x) => s.status[x.id]?.state === 'error');
+          return bad.length ? (
+            <button onClick={() => setTab('samples')} className="w-full mb-4 rounded-2xl bg-rose-500/15 border border-rose-500/30 p-3 text-left text-sm">
+              <span className="font-medium text-rose-300">Couldn’t load {bad.map((x) => `“${x.name}”`).join(', ')}.</span>{' '}
+              <span className="text-zinc-400">Delete and import again from Sounds.</span>
+            </button>
+          ) : null;
+        })()}
         {!s.ready ? (
           <p className="text-zinc-500 text-sm">Loading…</p>
         ) : (

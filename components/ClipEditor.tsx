@@ -11,7 +11,28 @@ import { Chip, Group, Segmented, Slider } from './ui';
 const BINS = 480;
 type Tab = 'trim' | 'sound' | 'fx' | 'chop';
 
-export default function ClipEditor({ s, source, sample, onDone, target }: { s: Studio; source: Source; sample?: Sample; onDone: () => void; target?: Target }) {
+type Props = { s: Studio; source: Source; sample?: Sample; onDone: () => void; target?: Target };
+
+export default function ClipEditor(props: Props) {
+  const st = props.s.status[props.source.id]?.state ?? (getBuffer(props.source.id) ? 'ready' : 'loading');
+  if (st === 'ready' && getBuffer(props.source.id)) return <Editor {...props} />;
+  if (st === 'error')
+    return (
+      <div className="flex flex-col gap-3 py-6 text-center">
+        <p className="font-medium">Couldn’t read “{props.source.name}”</p>
+        <p className="text-sm text-zinc-400">{props.s.status[props.source.id]?.error}</p>
+        <p className="text-sm text-zinc-400">Delete it in Sounds and import it again. Exporting the clip as MP4 or M4A first usually fixes it.</p>
+      </div>
+    );
+  return (
+    <div className="flex flex-col items-center gap-3 py-10">
+      <span className="size-6 rounded-full border-2 border-white/20 border-t-white animate-spin" />
+      <p className="text-sm text-zinc-400">Loading audio…</p>
+    </div>
+  );
+}
+
+function Editor({ s, source, sample, onDone, target }: Props) {
   const board = s.project?.kind === 'board';
   const buf = getBuffer(source.id);
   const dur = buf?.duration ?? 0;
@@ -46,7 +67,7 @@ export default function ClipEditor({ s, source, sample, onDone, target }: { s: S
 
   const [v0, v1] = view;
   const pk = useMemo(() => (buf ? peaks(buf, BINS, v0, v1) : null), [buf, v0, v1]);
-  const url = useMemo(() => (source.kind === 'video' ? URL.createObjectURL(source.blob) : ''), [source]);
+  const url = useMemo(() => (source.kind === 'video' && source.blob ? URL.createObjectURL(source.blob) : ''), [source]);
   useEffect(() => () => { url && URL.revokeObjectURL(url); stopPreview(); }, [url]);
   useEffect(() => { if (dur && v1 === 0) setView([0, dur]); }, [dur]);
 
@@ -162,7 +183,7 @@ export default function ClipEditor({ s, source, sample, onDone, target }: { s: S
     onDone();
   }
 
-  if (!buf) return <p className="text-sm text-zinc-400">Decoding audio…</p>;
+  if (!buf) return null;
 
   const pct = (t: number) => `${((t - v0) / (v1 - v0)) * 100}%`;
   const freePads = s.pads.filter((p) => !p).length;
@@ -171,7 +192,7 @@ export default function ClipEditor({ s, source, sample, onDone, target }: { s: S
 
   return (
     <div className="flex flex-col gap-5">
-      {source.kind === 'video' && (
+      {url && (
         <video ref={video} src={url} muted playsInline className="w-full max-h-44 rounded-2xl bg-black object-contain" />
       )}
 

@@ -28,6 +28,8 @@ export default function PadGrid({ s }: { s: Studio }) {
       <div className="grid grid-cols-4 gap-2 sm:gap-3 select-none touch-none">
         {s.pads.map((id, i) => {
           const smp = id ? s.byId[id] : null;
+          const st = smp ? s.status[smp.sourceId]?.state : undefined;
+          const waiting = st === 'loading', broken = st === 'error';
           const keySmp = s.keysPad !== null && s.pads[s.keysPad] ? s.byId[s.pads[s.keysPad]!] : null;
           return (
             <motion.button
@@ -51,7 +53,7 @@ export default function PadGrid({ s }: { s: Studio }) {
               />
               <span className="absolute top-1.5 right-2 text-[10px] text-zinc-500 uppercase hidden sm:block">{PAD_KEYS[i]}</span>
               <span className="absolute bottom-1.5 left-2 right-2 text-[10px] sm:text-xs font-medium truncate" style={{ color: keySmp?.color ?? smp?.color ?? '#52525b' }}>
-                {keySmp ? `+${i}` : smp ? smp.name : editing ? '+ assign' : ''}
+                {keySmp ? `+${i}` : smp ? (broken ? `${smp.name} (failed)` : waiting ? 'loading…' : smp.name) : editing ? '+ assign' : ''}
               </span>
               {editing && <span className="absolute inset-0 border-2 border-dashed border-white/20 rounded-2xl" />}
             </motion.button>

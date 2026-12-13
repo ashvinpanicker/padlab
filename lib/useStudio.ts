@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { db } from './db';
 import {
-  KIT, applyRouting, audioCtx, click, decodeSource, forgetBuffer, makeKitWav, playScene, playSample, startClock, stopSample, warm,
+  KIT, applyRouting, audioCtx, click, forgetBuffer, loadSource, makeKitWav, playScene, playSample, startClock, stopSample, warm,
 } from './audio';
 import {
   COLORS, DEFAULT_ROUTING, DEFAULT_SETTINGS, PAD_COUNT, STEPS, newProject, uid,
@@ -10,6 +10,7 @@ import {
 } from './types';
 
 const EMPTY_PADS: (string | null)[] = Array(PAD_COUNT).fill(null);
+const errText = (e: unknown) => (e as Error)?.message || 'This file could not be read.';
 
 export function useStudio() {
   // shared library
@@ -22,6 +23,9 @@ export function useStudio() {
   const [ready, setReady] = useState(false);
   const [hits, setHits] = useState<number[]>(Array(PAD_COUNT).fill(0));
   const [routing, setRoutingState] = useState<Routing>(DEFAULT_ROUTING);
+  // per-source load state, so the UI can show loading / errors instead of silently failing
+  const [status, setStatus] = useState<Record<string, { state: 'loading' | 'ready' | 'error'; error?: string }>>({});
+  const setSt = (id: string, state: 'loading' | 'ready' | 'error', error?: string) => setStatus((x) => ({ ...x, [id]: { state, error } }));
 
   const project = projects.find((p) => p.id === currentId) ?? projects[0];
   const pads = project?.pads ?? EMPTY_PADS;
@@ -78,7 +82,17 @@ export function useStudio() {
       setCurrentId(list.some((p) => p.id === cur) ? cur! : list[0].id);
       if (rt) setRoutingState({ ...DEFAULT_ROUTING, ...rt });
       setReady(true);
-      src.forEach((x) => decodeSource(x.id, x.blob).then(() => smp.filter((m) => m.sourceId === x.id).forEach(warm)).catch(() => {}));
+      // load one at a time (decoding big videos in parallel can stall phones); stored PCM loads instantly
+      setStatus(Object.fromEntries(src.map((x) => [x.id, { state: 'loading' as const }])));
+      for (const x of src) {
+        try {
+          const { pcm } = await loadSource(x);
+          if (pcm) await db.put('sources', x.id, { ...x, pcm }); // self-heal: next reload skips decoding
+          setSt(x.id, 'ready');
+        } catch (e) {
+          setSt(x.id, 'error', errText(e));
+        }
+      }
     })();
   }, []);
 
@@ -213,9 +227,13 @@ export function useStudio() {
 
   // ---- library ----
   async function addSource(file: File) {
-    const src: Source = { id: uid(), name: file.name.replace(/\.[^.]+$/, ''), blob: file, kind: file.type.startsWith('video') ? 'video' : 'audio', projectId: project?.id };
-    await decodeSource(src.id, file);
+    const kind = file.type.startsWith('video') || /\.(mov|mp4|m4v|webm)$/i.test(file.name) ? 'video' : 'audio';
+    const src: Source = { id: uid(), name: file.name.replace(/\.[^.]+$/, ''), kind, projectId: project?.id };
+    const { pcm } = await loadSource({ id: src.id, blob: file }); // throws if the browser can't read the audio
+    src.pcm = pcm!;
+    if (kind === 'video') src.blob = file; // kept only to show the picture while clipping
     await db.put('sources', src.id, src);
+    setSt(src.id, 'ready');
     setSources((x) => [...x, src]);
     return src;
   }
@@ -337,9 +355,10 @@ export function useStudio() {
   // ---- built-in drum kit ----
   async function loadKit(t: Target = {}) {
     const { blob, hits } = await makeKitWav();
-    const src: Source = { id: uid(), name: 'Drum kit', blob, kind: 'audio', projectId: project?.id };
-    await decodeSource(src.id, blob);
+    const src: Source = { id: uid(), name: 'Drum kit', kind: 'audio', projectId: project?.id };
+    src.pcm = (await loadSource({ id: src.id, blob })).pcm!;
     await db.put('sources', src.id, src);
+    setSt(src.id, 'ready');
     const made: Sample[] = hits.map((h, i) => ({
       id: uid(), sourceId: src.id, name: h.name, start: h.start, end: h.end, gain: 1, color: COLORS[i % COLORS.length],
       ...(h.name.includes('hat') || h.name === 'Hat' ? { fx: { choke: true } } : {}),
@@ -396,7 +415,7 @@ export function useStudio() {
   }
 
   return {
-    ready, sources, samples, scenes, pads, hits, byId, recording, playingId,
+    ready, sources, samples, scenes, pads, hits, byId, recording, playingId, status,
     settings, pattern, seqStep, keysPad, projects, project, groups, routing,
     hitPad, toggleSound, addSource, removeSource, saveSample, removeSample, assignPad, placeOf, place,
     startRec, stopRec, startScene, stopScene, updateScene, removeScene,

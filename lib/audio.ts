@@ -20,16 +20,61 @@ export function audioCtx() {
 /** Output node for a context: the routable master bus live, plain destination when rendering offline. */
 const bus = (c: BaseAudioContext): AudioNode => (c === ctx && master ? master : c.destination);
 
-export async function decodeSource(id: string, blob: Blob) {
-  if (buffers.has(id)) return buffers.get(id)!;
-  let buf: AudioBuffer;
+const SR = 44100;
+
+/** Decode with a throwaway offline context, so it never depends on the live (maybe suspended) one. */
+function nativeDecode(data: ArrayBuffer): Promise<AudioBuffer> {
+  const C = window.OfflineAudioContext || (window as any).webkitOfflineAudioContext;
+  const c = new C(2, 1, SR);
+  return new Promise((res, rej) => {
+    // callback form works on older Safari; the promise form is caught too
+    const p = c.decodeAudioData(data, res, rej);
+    if (p && typeof (p as Promise<AudioBuffer>).catch === 'function') (p as Promise<AudioBuffer>).catch(rej);
+  });
+}
+
+/** Decode any audio/video file into an AudioBuffer (native first, then the demuxer for .mov and friends). */
+export async function decodeFile(blob: Blob): Promise<AudioBuffer> {
   try {
-    buf = await audioCtx().decodeAudioData(await blob.arrayBuffer());
+    return await nativeDecode(await blob.arrayBuffer());
   } catch {
-    buf = await demuxDecode(blob); // .mov and other containers the browser's quick path rejects
+    return await demuxDecode(blob);
   }
-  buffers.set(id, buf);
-  return buf;
+}
+
+/** Compact 16-bit copy of decoded audio, stored with the source so reloads never decode again. */
+export type Pcm = { sr: number; ch: ArrayBuffer[] };
+export function toPcm(buf: AudioBuffer): Pcm {
+  const ch: ArrayBuffer[] = [];
+  for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) {
+    const f = buf.getChannelData(c), i16 = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++) { const v = Math.max(-1, Math.min(1, f[i])); i16[i] = v < 0 ? v * 0x8000 : v * 0x7fff; }
+    ch.push(i16.buffer);
+  }
+  return { sr: buf.sampleRate, ch };
+}
+function fromPcm(p: Pcm) {
+  const len = p.ch[0].byteLength / 2;
+  const out = new AudioBuffer({ numberOfChannels: p.ch.length, length: Math.max(1, len), sampleRate: p.sr });
+  p.ch.forEach((ab, c) => {
+    const i16 = new Int16Array(ab), f = out.getChannelData(c);
+    for (let i = 0; i < len; i++) f[i] = i16[i] / 0x8000;
+  });
+  return out;
+}
+
+/** Make a source playable. Returns the decoded buffer (and fresh PCM if it had to decode). */
+export async function loadSource(src: { id: string; blob?: Blob; pcm?: Pcm }) {
+  if (buffers.has(src.id)) return { buf: buffers.get(src.id)!, pcm: null };
+  if (src.pcm) {
+    const buf = fromPcm(src.pcm);
+    buffers.set(src.id, buf);
+    return { buf, pcm: null };
+  }
+  if (!src.blob) throw new Error('The original file is missing. Delete it and import it again.');
+  const buf = await decodeFile(src.blob);
+  buffers.set(src.id, buf);
+  return { buf, pcm: toPcm(buf) };
 }
 
 /** Fallback: demux with mediabunny (MOV/MP4/MKV/WebM…) and decode via WebCodecs. Loaded only when needed. */
@@ -46,7 +91,7 @@ async function demuxDecode(blob: Blob) {
   for await (const { buffer } of new AudioBufferSink(track).buffers()) parts.push(buffer);
   if (!parts.length) throw new Error('No audio found in this file.');
   const { sampleRate, numberOfChannels } = parts[0];
-  const out = audioCtx().createBuffer(numberOfChannels, parts.reduce((n, p) => n + p.length, 0), sampleRate);
+  const out = new AudioBuffer({ numberOfChannels, length: parts.reduce((n, p) => n + p.length, 0), sampleRate });
   for (let c = 0, o = 0; c < numberOfChannels; c++, o = 0)
     for (const p of parts) { out.getChannelData(c).set(p.getChannelData(Math.min(c, p.numberOfChannels - 1)), o); o += p.length; }
   return out;

@@ -1,4 +1,8 @@
-export type Source = { id: string; name: string; blob: Blob; kind: 'audio' | 'video'; projectId?: string };
+export type Source = {
+  id: string; name: string; kind: 'audio' | 'video'; projectId?: string;
+  blob?: Blob; // original file (kept for video preview)
+  pcm?: { sr: number; ch: ArrayBuffer[] }; // decoded 16-bit audio, so reloads never need to decode again
+};
 
 export type Sample = {
   id: string;

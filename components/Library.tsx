@@ -54,7 +54,7 @@ export default function Library({ s, target }: { s: Studio; target?: Target }) {
           <Row key={src.id} onClick={() => setEdit({ source: src })}
             left={<span className="grid place-items-center size-9 rounded-xl bg-zinc-800 text-zinc-300"><Icon name={src.name === 'Drum kit' ? 'drum' : src.kind === 'video' ? 'video' : 'wave'} className="size-4" /></span>}
             label={src.name}
-            sub={`${s.samples.filter((x) => x.sourceId === src.id).length} samples`}
+            sub={s.status[src.id]?.state === 'error' ? 'Failed to load. Delete and import again' : s.status[src.id]?.state === 'loading' ? 'Loading…' : `${s.samples.filter((x) => x.sourceId === src.id).length} samples`}
             onDelete={() => s.removeSource(src.id)} />
         ))}
       </Section>
