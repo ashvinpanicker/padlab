@@ -1,20 +1,20 @@
 'use client';
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { playSample, voiceLength } from '@/lib/audio';
 import { DEFAULT_FX, type Sample, type Source } from '@/lib/types';
 import type { Studio } from '@/lib/useStudio';
 import ClipEditor from './ClipEditor';
 import Sheet from './Sheet';
+import AddSound from './AddSound';
+import { Icon } from './ui';
 
 export default function Library({ s }: { s: Studio }) {
-  const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [edit, setEdit] = useState<{ source: Source; sample?: Sample } | null>(null);
 
-  async function onFiles(list: FileList | null) {
-    const files = Array.from(list ?? []); // copy: clearing the input empties the live FileList
+  async function onFiles(files: File[]) {
     if (!files.length) return;
     setBusy(true); setErr('');
     let last: Source | null = null;
@@ -22,27 +22,24 @@ export default function Library({ s }: { s: Studio }) {
       try { last = await s.addSource(f); } catch (e) { setErr(`Couldn't read "${f.name}": ${(e as Error)?.message || 'unsupported format'}`); }
     }
     setBusy(false);
-    if (input.current) input.current.value = '';
     if (last && files.length === 1) setEdit({ source: last }); // jump straight into clipping
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <motion.button whileTap={{ scale: 0.97 }} onClick={() => input.current?.click()}
-        className="h-28 rounded-2xl border-2 border-dashed border-white/15 flex flex-col items-center justify-center gap-1 text-zinc-300">
-        <span className="text-2xl">＋</span>
-        <span className="text-sm">{busy ? 'Loading…' : 'Upload audio or video'}</span>
-      </motion.button>
-      {!s.sources.some((x) => x.name === 'Drum kit') && (
-        <button onClick={() => s.loadKit()} className="-mt-3 h-11 rounded-xl bg-zinc-900 border border-white/5 text-sm text-zinc-300">＋ Add built-in drum kit</button>
-      )}
-      <input ref={input} type="file" accept="audio/*,video/*,.mov,.m4a,.mp4" multiple hidden onChange={(e) => onFiles(e.target.files)} />
-      {err && <p className="text-sm text-rose-400 -mt-4">{err}</p>}
+    <div className="flex flex-col gap-8">
+      <section className="flex flex-col gap-3">
+        <div className="flex items-baseline justify-between">
+          <h2 className="font-semibold">Add a sound</h2>
+          {busy && <span className="text-xs text-zinc-400">Loading…</span>}
+        </div>
+        <AddSound s={s} onFile={onFiles} />
+        {err && <p className="text-sm text-rose-400">{err}</p>}
+      </section>
 
       <Section title="Sources" hint="Tap to clip a new sample">
         {s.sources.map((src) => (
           <Row key={src.id} onClick={() => setEdit({ source: src })}
-            left={<span className="text-lg">{src.kind === 'video' ? '🎬' : '🎵'}</span>}
+            left={<span className="grid place-items-center size-9 rounded-xl bg-zinc-800 text-zinc-300"><Icon name={src.name === 'Drum kit' ? 'drum' : src.kind === 'video' ? 'video' : 'wave'} className="size-4" /></span>}
             label={src.name}
             sub={`${s.samples.filter((x) => x.sourceId === src.id).length} samples`}
             onDelete={() => s.removeSource(src.id)} />

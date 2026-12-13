@@ -12,8 +12,10 @@ export type Sample = {
 };
 
 export type Fx = {
-  semis: number; // transpose, -24..24 (changes speed too, like a classic sampler)
+  semis: number; // pitch, -24..24 semitones
   cents: number; // fine tune, -100..100
+  speed: number; // 0.5..2, playback speed
+  tape: boolean; // true: pitch and speed move together (classic sampler / vinyl). false: independent
   reverse: boolean;
   filter: 'off' | 'lowpass' | 'highpass';
   cutoff: number; // Hz
@@ -29,11 +31,12 @@ export type Fx = {
 };
 
 export const DEFAULT_FX: Fx = {
-  semis: 0, cents: 0, reverse: false, filter: 'off', cutoff: 2000, q: 1, drive: 0, pan: 0,
+  semis: 0, cents: 0, speed: 1, tape: false, reverse: false, filter: 'off', cutoff: 2000, q: 1, drive: 0, pan: 0,
   attack: 0.002, release: 0.01, delay: 0, delayTime: 0.25, reverb: 0, choke: false,
 };
 
-export const fxOf = (s: { fx?: Partial<Fx> }): Fx => ({ ...DEFAULT_FX, ...s.fx });
+// Samples made before the speed control existed were transposed tape-style; keep them sounding the same.
+export const fxOf = (s: { fx?: Partial<Fx> }): Fx => ({ ...DEFAULT_FX, ...(s.fx?.semis && s.fx.tape === undefined ? { tape: true } : {}), ...s.fx });
 
 export type SceneEvent = { t: number; sampleId: string; pad: number; semis?: number }; // semis: keys mode
 

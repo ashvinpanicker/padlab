@@ -1,4 +1,6 @@
-import { fxOf, type Sample, type Scene } from './types';
+import { fxOf, type Fx, type Sample, type Scene } from './types';
+import { slice, stretch } from './dsp';
+export { peaks } from './dsp';
 
 let ctx: AudioContext | null = null;
 const buffers = new Map<string, AudioBuffer>(); // sourceId -> decoded audio
@@ -47,19 +49,30 @@ export const forgetBuffer = (sourceId: string) => buffers.delete(sourceId);
 type Voice = { src: AudioBufferSourceNode; out: AudioNode[] };
 const active = new Set<Voice>();
 const lastVoice = new Map<string, Voice>(); // for choke
-const reversed = new Map<string, AudioBuffer>();
 const reverbs = new WeakMap<BaseAudioContext, ConvolverNode>();
 
-/** Reversed copy of just the clipped region (cached). */
-function reversedSlice(s: Sample, buf: AudioBuffer) {
-  const key = `${s.sourceId}:${s.start}:${s.end}`;
-  if (!reversed.has(key)) {
-    const a = Math.floor(s.start * buf.sampleRate), b = Math.floor(s.end * buf.sampleRate);
-    const out = new AudioBuffer({ numberOfChannels: buf.numberOfChannels, length: Math.max(1, b - a), sampleRate: buf.sampleRate });
-    for (let c = 0; c < buf.numberOfChannels; c++) out.getChannelData(c).set(buf.getChannelData(c).slice(a, b).reverse());
-    reversed.set(key, out);
-  }
-  return reversed.get(key)!;
+// Prepared buffers: the clipped region, reversed and/or time-stretched as needed. Small LRU cache.
+const prepared = new Map<string, AudioBuffer>();
+function prepare(s: Sample, f: Fx, buf: AudioBuffer) {
+  const k = stretchFactor(f);
+  const key = `${s.sourceId}:${s.start}:${s.end}:${f.reverse}:${k.toFixed(4)}`;
+  let out = prepared.get(key);
+  if (out) { prepared.delete(key); prepared.set(key, out); return out; } // refresh LRU position
+  out = stretch(slice(buf, s.start, s.end, f.reverse), k);
+  prepared.set(key, out);
+  if (prepared.size > 48) prepared.delete(prepared.keys().next().value!);
+  return out;
+}
+
+// Pitch comes from playback rate. In non-tape mode the audio is pre-stretched so the length follows `speed` only.
+const pitchRatio = (f: Fx) => Math.pow(2, (f.semis + f.cents / 100) / 12);
+const stretchFactor = (f: Fx) => (f.tape ? 1 : pitchRatio(f) / f.speed);
+const baseRate = (f: Fx) => (f.tape ? f.speed * pitchRatio(f) : pitchRatio(f));
+
+/** Warm the cache so the first tap doesn't stall on a time-stretch. */
+export function warm(s: Sample) {
+  const buf = buffers.get(s.sourceId);
+  if (buf) prepare(s, fxOf(s), buf);
 }
 
 /** One shared reverb per context, generated impulse (no asset files). */
@@ -84,10 +97,10 @@ const driveCurve = (amt: number) => {
   return curve;
 };
 
-/** Real-time length of a sample after transpose. */
+/** Real-time length of a sample after pitch/speed. extraSemis (keys mode) is tape-style. */
 export const voiceLength = (s: Sample, extraSemis = 0) => {
   const f = fxOf(s);
-  return Math.max(0.01, s.end - s.start) / Math.pow(2, (f.semis + extraSemis) / 12 + f.cents / 1200);
+  return (Math.max(0.01, s.end - s.start) * stretchFactor(f)) / baseRate(f) / Math.pow(2, extraSemis / 12);
 };
 
 /** Play a sample now (or at `when`) through its effect chain. */
@@ -99,7 +112,7 @@ export function playSample(s: Sample, when = 0, c: BaseAudioContext = audioCtx()
   const dur = voiceLength(s, extraSemis);
 
   const src = c.createBufferSource();
-  src.playbackRate.value = Math.pow(2, (f.semis + extraSemis) / 12 + f.cents / 1200);
+  src.playbackRate.value = baseRate(f) * Math.pow(2, extraSemis / 12);
   let node: AudioNode = src;
   const chain = (n: AudioNode) => { node.connect(n); node = n; };
 
@@ -141,8 +154,8 @@ export function playSample(s: Sample, when = 0, c: BaseAudioContext = audioCtx()
     outs.push(send);
   }
 
-  if (f.reverse) { src.buffer = reversedSlice(s, buf); src.start(t); }
-  else { src.buffer = buf; src.start(t, s.start, Math.max(0.01, s.end - s.start)); }
+  src.buffer = prepare(s, f, buf);
+  src.start(t);
 
   if (c === ctx) {
     const v = { src, out: outs };
@@ -210,16 +223,6 @@ export function toWav(buf: AudioBuffer) {
   return new Blob([out], { type: 'audio/wav' });
 }
 
-/** Downsampled peaks for drawing a waveform. */
-export function peaks(buf: AudioBuffer, bins: number) {
-  const d = buf.getChannelData(0), step = Math.max(1, Math.floor(d.length / bins)), out = new Float32Array(bins);
-  for (let i = 0; i < bins; i++) {
-    let m = 0;
-    for (let j = i * step, e = Math.min(d.length, j + step); j < e; j += 8) m = Math.max(m, Math.abs(d[j]));
-    out[i] = m;
-  }
-  return out;
-}
 
 /** Metronome blip. */
 export function click(when: number, accent: boolean) {

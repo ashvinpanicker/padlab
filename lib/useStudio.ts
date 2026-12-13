@@ -1,7 +1,7 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { db } from './db';
-import { KIT, audioCtx, click, decodeSource, forgetBuffer, makeKitWav, playScene, playSample, startClock } from './audio';
+import { KIT, audioCtx, click, decodeSource, forgetBuffer, makeKitWav, playScene, playSample, startClock, warm } from './audio';
 import {
   COLORS, DEFAULT_SETTINGS, PAD_COUNT, STEPS, type Pattern, type Sample, type Scene, type SceneEvent, type Settings, type Source, uid,
 } from './types';
@@ -49,7 +49,7 @@ export function useStudio() {
       if (pt) setPatternState(pt);
       setReady(true);
       // decode lazily in background
-      src.forEach((s) => decodeSource(s.id, s.blob).catch(() => {}));
+      src.forEach((x) => decodeSource(x.id, x.blob).then(() => smp.filter((m) => m.sourceId === x.id).forEach(warm)).catch(() => {}));
     })();
   }, []);
 
@@ -107,6 +107,7 @@ export function useStudio() {
   async function saveSample(s: Omit<Sample, 'id' | 'color'> & { id?: string; color?: string }, pad: number | null) {
     const full: Sample = { color: COLORS[samples.length % COLORS.length], ...s, id: s.id ?? uid() } as Sample;
     await db.put('samples', full.id, full);
+    warm(full);
     setSamples((x) => [...x.filter((y) => y.id !== full.id), full]);
     if (pad !== null) savePads(pads.map((p, i) => (i === pad ? full.id : p)));
     return full;
@@ -196,15 +197,24 @@ export function useStudio() {
       id: uid(), sourceId: src.id, name: h.name, start: h.start, end: h.end, gain: 1, color: COLORS[i % COLORS.length],
       ...(h.name.includes('hat') || h.name === 'Hat' ? { fx: { choke: true } } : {}),
     }));
+    setSources((x) => [...x, src]);
+    await addSamples(made);
+    return KIT.length;
+  }
+
+  /** Save several samples at once and drop them on empty pads (from `from` onward, then wrap). Returns how many got a pad. */
+  async function addSamples(made: Sample[], from = 0) {
     await Promise.all(made.map((m) => db.put('samples', m.id, m)));
-    // fill empty pads, in kit order
+    made.forEach(warm);
     const next = [...pads];
     let k = 0;
-    for (let i = 0; i < next.length && k < made.length; i++) if (!next[i]) next[i] = made[k++].id;
-    setSources((x) => [...x, src]);
+    for (let n = 0; n < next.length && k < made.length; n++) {
+      const i = (from + n) % next.length;
+      if (!next[i]) next[i] = made[k++].id;
+    }
     setSamples((x) => [...x, ...made]);
     savePads(next);
-    return KIT.length;
+    return k;
   }
 
   function stopScene() {
@@ -243,7 +253,7 @@ export function useStudio() {
     settings, pattern, seqStep, keysPad,
     hitPad, addSource, removeSource, saveSample, removeSample, assignPad,
     startRec, stopRec, startScene, stopScene, updateScene, removeScene,
-    setSettings, toggleStep, setPattern, startSeq, stopSeq, patternToScene, toggleKeys, loadKit,
+    setSettings, toggleStep, setPattern, startSeq, stopSeq, patternToScene, toggleKeys, loadKit, addSamples,
   };
 }
 
